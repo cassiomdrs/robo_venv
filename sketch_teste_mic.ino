@@ -1,14 +1,7 @@
 #include <Arduino.h>
-#include <WiFi.h>
-#include <HTTPClient.h>
 #include <Adafruit_NeoPixel.h>
 #include <math.h>
 #include "driver/i2s_std.h"
-
-// Wi-Fi e IP do seu PC onde roda o servidor Python com Whisper
-const char* WIFI_SSID = "NOMEDOWIFI";
-const char* WIFI_PASS = "SENHADOWIFI";
-const char* STT_SERVER_URL = "http://IP_DO_SERVIDOR:5005/transcribe";
 
 // Pinos do microfone INMP441
 #define I2S_SCK 4
@@ -19,15 +12,14 @@ const char* STT_SERVER_URL = "http://IP_DO_SERVIDOR:5005/transcribe";
 #define RGB_LED_PIN 48
 #define NUM_PIXELS  1
 
-// Captura de áudio: 16 kHz, 16-bit, mono por 2.5s = 40.000 amostras (~80 KB na SRAM)
+// 16 kHz, 16-bit, mono por 2.2s
 static const uint32_t SAMPLE_RATE = 16000;
-static const float RECORD_SECONDS = 2.5f;
+static const float RECORD_SECONDS = 2.2f;
 static const size_t TOTAL_SAMPLES = (size_t)(SAMPLE_RATE * RECORD_SECONDS);
-static const size_t CHUNK_SAMPLES = 512;
+static const size_t CHUNK_SAMPLES = 256;
 
-// Ajuste de ganho e disparo por energia de voz
 static const float AUDIO_GAIN = 1.0f;
-static const float TRIGGER_RMS = 2200.0f;
+static const float TRIGGER_RMS = 2000.0f;
 
 Adafruit_NeoPixel ledRgb(NUM_PIXELS, RGB_LED_PIN, NEO_GRB + NEO_KHZ800);
 i2s_chan_handle_t rx_handle = NULL;
@@ -42,7 +34,6 @@ static void setLedColor(uint8_t r, uint8_t g, uint8_t b) {
 
 static float calculateRms(const int16_t *buf, size_t count) {
   if (count == 0) return 0.0f;
-
   double sum_sq = 0.0;
   for (size_t i = 0; i < count; i++) {
     double s = (double)buf[i];
@@ -54,7 +45,6 @@ static float calculateRms(const int16_t *buf, size_t count) {
 static bool initMicrophoneI2S() {
   i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
   if (i2s_new_channel(&chan_cfg, NULL, &rx_handle) != ESP_OK) {
-    Serial.println("Falha ao criar canal I2S.");
     return false;
   }
 
@@ -77,10 +67,10 @@ static bool initMicrophoneI2S() {
       }
     }
   };
+  std_cfg.slot_cfg.slot_mask = I2S_STD_SLOT_LEFT;
 
   if (i2s_channel_init_std_mode(rx_handle, &std_cfg) != ESP_OK ||
       i2s_channel_enable(rx_handle) != ESP_OK) {
-    Serial.println("Falha ao iniciar microfone I2S.");
     return false;
   }
 
@@ -98,99 +88,56 @@ static size_t readAudioChunk(int16_t *dest, size_t max_samples) {
 
   size_t samples_read = bytes_read / sizeof(int32_t);
   for (size_t i = 0; i < samples_read; i++) {
-    int16_t sample16 = (int16_t)(i2s_read_buf[i] >> 16);
-    float scaled = (float)sample16 * AUDIO_GAIN;
-
+    int32_t shifted = i2s_read_buf[i] >> 14;
+    float scaled = (float)shifted * AUDIO_GAIN;
     if (scaled > 32767.0f) scaled = 32767.0f;
     if (scaled < -32768.0f) scaled = -32768.0f;
-
     dest[i] = (int16_t)scaled;
   }
 
   return samples_read;
 }
 
-static String sendAudioToLocalTranscriber(const int16_t *samples, size_t sampleCount) {
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("Wi-Fi desconectado.");
-    return "";
-  }
+static void sendPcmOverSerial(const int16_t *samples, size_t sampleCount) {
+  uint32_t byteCount = (uint32_t)(sampleCount * sizeof(int16_t));
+  const uint8_t magicStart[4] = {'A', 'U', 'D', '0'};
+  const uint8_t magicEnd[4]   = {'E', 'N', 'D', '0'};
 
-  HTTPClient http;
-  http.setTimeout(15000);
-
-  if (!http.begin(STT_SERVER_URL)) {
-    Serial.println("Falha ao iniciar requisicao HTTP.");
-    return "";
-  }
-
-  http.addHeader("Content-Type", "application/octet-stream");
-
-  size_t payloadBytes = sampleCount * sizeof(int16_t);
-  int httpCode = http.POST((uint8_t *)samples, payloadBytes);
-
-  String transcript = "";
-  if (httpCode > 0) {
-    if (httpCode == HTTP_CODE_OK) {
-      transcript = http.getString();
-      transcript.trim();
-    } else {
-      Serial.printf("Servidor retornou HTTP %d\n", httpCode);
-    }
-  } else {
-    Serial.printf("Erro HTTP: %s\n", http.errorToString(httpCode).c_str());
-  }
-
-  http.end();
-  return transcript;
+  Serial.write(magicStart, 4);
+  Serial.write((const uint8_t *)&byteCount, sizeof(uint32_t));
+  Serial.write((const uint8_t *)samples, byteCount);
+  Serial.write(magicEnd, 4);
+  Serial.flush();
 }
 
 void setup() {
-  Serial.begin(115200);
+  Serial.begin(921600);
   delay(800);
 
   ledRgb.begin();
   ledRgb.setBrightness(40);
-  setLedColor(0, 0, 20); // Azul fraco indicando aguardando Wi-Fi
+  setLedColor(0, 20, 0);
 
   audio_buffer = (int16_t *)malloc(TOTAL_SAMPLES * sizeof(int16_t));
-  if (audio_buffer == NULL) {
-    Serial.println("Falha ao alocar buffer de audio na SRAM interna.");
-    while (true) delay(1000);
+  if (audio_buffer == NULL || !initMicrophoneI2S()) {
+    setLedColor(80, 0, 0);
+    while (true) {
+      delay(1000);
+    }
   }
-
-  if (!initMicrophoneI2S()) {
-    while (true) delay(1000);
-  }
-
-  Serial.print("Conectando ao Wi-Fi");
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(400);
-    Serial.print(".");
-  }
-  Serial.println();
-  Serial.print("Wi-Fi conectado! IP da ESP32-S3: ");
-  Serial.println(WiFi.localIP());
-
-  setLedColor(0, 20, 0); // Verde fraco indicando pronto para ouvir
-  Serial.println("Pronto! Fale pelo microfone INMP441 para ver o texto no Monitor Serial.");
 }
 
 void loop() {
-  size_t readCount = readAudioChunk(audio_buffer, CHUNK_SAMPLES);
-  if (readCount == 0) {
+  size_t count = readAudioChunk(audio_buffer, CHUNK_SAMPLES);
+  if (count == 0) {
     delay(10);
     return;
   }
 
-  float rms = calculateRms(audio_buffer, readCount);
-
+  float rms = calculateRms(audio_buffer, count);
   if (rms >= TRIGGER_RMS) {
-    setLedColor(80, 80, 0); // Amarelo durante captura e transcrição
-    Serial.printf("\n[Fala detectada | RMS: %.0f] Gravando %.1fs...\n", rms, RECORD_SECONDS);
-
-    size_t captured = readCount;
+    setLedColor(80, 80, 0);
+    size_t captured = count;
     while (captured < TOTAL_SAMPLES) {
       size_t remaining = TOTAL_SAMPLES - captured;
       size_t toRead = (remaining > CHUNK_SAMPLES) ? CHUNK_SAMPLES : remaining;
@@ -199,16 +146,10 @@ void loop() {
       captured += got;
     }
 
-    String text = sendAudioToLocalTranscriber(audio_buffer, captured);
-    if (text.length() > 0) {
-      Serial.print("VOCE DISSE: ");
-      Serial.println(text);
-    } else {
-      Serial.println("(Nenhuma transcricao retornada)");
-    }
-
-    setLedColor(0, 20, 0); // Volta para pronto
-    delay(300);
+    setLedColor(0, 0, 80);
+    sendPcmOverSerial(audio_buffer, captured);
+    delay(400);
+    setLedColor(0, 20, 0);
   }
 
   delay(10);
